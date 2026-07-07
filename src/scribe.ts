@@ -138,7 +138,11 @@ export async function tryCreateDb(): Promise<void> {
         console.log(res)
     } catch (err) {
         const error = err as PgtoolsError
-        if (error.name !== "duplicate_database") throw err
+        if (error.name === "duplicate_database") return
+        // Non-fatal: behind a connection pooler (PgBouncer) the maintenance database
+        // isn't reachable to run CREATE DATABASE. That's fine — the DB is expected to
+        // already exist, and the workers connect to argv.dbName directly. Log, don't crash.
+        console.warn(`tryCreateDb skipped (${(err as Error).message}) — assuming '${argv.dbName}' already exists`)
     }
 }
 
@@ -425,6 +429,9 @@ class DB {
     private defaultSchema: object
     private redisError = false
     private schemaCache: RedisClientType
+    // Per-process record of which components (and their column-defs) have already had
+    // their table materialized, so DDL runs once per column-set instead of per write.
+    private ensuredSchemas: Map<string, Set<string>> = new Map()
 
     constructor(db: pgPromise.IDatabase<Record<string, never>>, schemaOverride: any = undefined) {
         this.db = db
@@ -584,17 +591,55 @@ class DB {
     }
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    /**
+     * Ensure a component's table (and its *_history) exist and carry every column the
+     * incoming record needs — but do the DDL AT MOST ONCE per column-set per process,
+     * not on every write.
+     *
+     * `ALTER TABLE ... ADD COLUMN` takes an ACCESS EXCLUSIVE lock even when it's a no-op,
+     * so running it per insert serializes all writes to the table. CREATE/ALTER
+     * ... IF NOT EXISTS stay idempotent, so the first write from each worker safely
+     * (re)materializes; steady-state writes skip all DDL and run only the INSERT
+     * (row-level locks → fully concurrent).
+     */
+    private async ensureSchema(component: string, queryData: { sqlColumnSchemas: string[] }): Promise<void> {
+        const columnDefs = queryData.sqlColumnSchemas
+        const ensured = this.ensuredSchemas.get(component)
+
+        if (!ensured) {
+            await this.db.query(
+                `CREATE TABLE IF NOT EXISTS ${component}(id serial PRIMARY KEY, ${columnDefs.join(",")})`
+            )
+            await this.db.query(
+                `CREATE TABLE IF NOT EXISTS ${component}_history(id serial PRIMARY KEY, foreignKey integer REFERENCES ${component} (id) ON DELETE CASCADE, patches json)`
+            )
+            if (columnDefs.length > 0) {
+                await this.db.query(
+                    `ALTER TABLE ${component} ADD COLUMN IF NOT EXISTS ${columnDefs.join(", ADD COLUMN IF NOT EXISTS ")}`
+                )
+            }
+            this.ensuredSchemas.set(component, new Set(columnDefs))
+            return
+        }
+
+        // Table already materialized this process; only ALTER if a genuinely new column shows up.
+        const missing = columnDefs.filter((def) => !ensured.has(def))
+        if (missing.length > 0) {
+            await this.db.query(
+                `ALTER TABLE ${component} ADD COLUMN IF NOT EXISTS ${missing.join(", ADD COLUMN IF NOT EXISTS ")}`
+            )
+            for (const def of missing) ensured.add(def)
+        }
+    }
+
     public async createSingle(component: string, data: JSON, schema: object): Promise<any> {
         // make table and record for info sent
         const queryData = this.formatQueryData(data, schema)
 
-        const createQuery = `CREATE TABLE IF NOT EXISTS ${component}(id serial PRIMARY KEY, ${queryData.sqlColumnSchemas.join(",")})`
-
-        const createHistoryQuery = `CREATE TABLE IF NOT EXISTS ${component}_history(id serial PRIMARY KEY, foreignKey integer REFERENCES ${component} (id) ON DELETE CASCADE, patches json)`
-
-        const ensureAllColumnsExistQuery = `ALTER TABLE ${component} ADD COLUMN IF NOT EXISTS ${queryData.sqlColumnSchemas.join(
-            ", ADD COLUMN IF NOT EXISTS "
-        )}`
+        // Materialize/evolve the schema once per column-set (see ensureSchema) instead of
+        // running CREATE + ALTER on every insert — that ALTER's exclusive lock is what
+        // serialized writes and capped throughput.
+        await this.ensureSchema(component, queryData)
 
         const insertQuery = `INSERT INTO ${component}(${queryData.sqlColumnNames.join(",")}) values(${queryData.sqlColumnIndexes.join(
             ","
@@ -603,9 +648,6 @@ class DB {
         const insertHistoryQuery = `INSERT INTO ${component}_history(foreignKey, patches) values($1, CAST ($2 AS JSON)) RETURNING *`
         // TODO do individual try catches so we can roll back the parts that did succeed if needed and so we can res.send error messages
         try {
-            await this.db.query(createQuery)
-            await this.db.query(createHistoryQuery)
-            await this.db.query(ensureAllColumnsExistQuery)
             const result = await this.db.query(insertQuery, queryData.dataArray)
             const resultString = JSON.stringify(result[0])
             const dmp = new diff_match_patch()
@@ -918,9 +960,6 @@ class DB {
         )}) WHERE id = ${id} RETURNING *`
 
         const updateHistoryQuery = `UPDATE ${component}_history SET patches = $1 WHERE foreignKey = ${id} RETURNING *`
-        const ensureAllColumnsExistQuery = `ALTER TABLE ${component} ADD COLUMN IF NOT EXISTS ${queryData.sqlColumnSchemas.join(
-            ", ADD COLUMN IF NOT EXISTS "
-        )}`
 
         const insertHistoryQuery = `INSERT INTO ${component}_history(foreignKey, patches) values($1, CAST ($2 AS JSON)) RETURNING *`
         try {
@@ -931,7 +970,7 @@ class DB {
             }
 
             const oldHistory = await this.getSingleHistoryRaw(component, id)
-            await this.db.query(ensureAllColumnsExistQuery)
+            await this.ensureSchema(component, queryData)
             const result = await this.db.query(updateQuery, queryData.dataArray)
             const dmp = new diff_match_patch()
             const diff = dmp.patch_make(JSON.stringify(result[0]), JSON.stringify(oldVersion[0]))
